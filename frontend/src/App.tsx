@@ -3,6 +3,17 @@ import './App.css'
 
 type View = 'console' | 'performance' | 'files' | 'plugins' | 'players' | 'schedules' | 'backups' | 'settings'
 type IconName = 'console' | 'performance' | 'files' | 'plugins' | 'players' | 'schedules' | 'backups' | 'settings' | 'cpu' | 'mem' | 'disk' | 'users' | 'net' | 'down' | 'up' | 'play' | 'restart' | 'stop' | 'gear' | 'power' | 'copy' | 'folder' | 'file' | 'alert' | 'trash' | 'check' | 'lock' | 'x'
+type ServerInfo = { id: string; name: string; state: string; running: boolean; engine: string; version: string; node: string; address: string; uptimeSeconds: number; onlinePlayers: string[] }
+
+async function api<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init)
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({})) as { error?: string }
+    throw new Error(body.error || `Request failed (${response.status})`)
+  }
+  if (response.status === 204) return undefined as T
+  return response.json() as Promise<T>
+}
 
 const icons: Record<IconName, ReactNode> = {
   console: <><path d="M4 17l6-6-6-6"/><path d="M12 19h8"/></>,
@@ -53,24 +64,56 @@ function Sparkline({ color = '#e5584e' }: { color?: string }) {
 
 function App() {
   const [view, setView] = useState<View>('console')
-  const [server, setServer] = useState<Record<string, unknown>>({})
+  const [servers, setServers] = useState<ServerInfo[]>([])
+  const [serverId, setServerId] = useState('')
+  const [server, setServer] = useState<Partial<ServerInfo>>({})
   const [metrics, setMetrics] = useState<Record<string, number>>({})
   const [logs, setLogs] = useState<string[]>([])
   const [toast, setToast] = useState('')
 
   useEffect(() => {
-    Promise.all([
-      fetch('/api/server').then(r => r.ok ? r.json() : {}),
-      fetch('/api/metrics').then(r => r.ok ? r.json() : {}),
+    api<ServerInfo[]>('/api/servers').then(list => {
+      setServers(list)
+      setServerId(current => current || list[0]?.id || '')
+    }).catch(error => setToast(error.message))
+  }, [])
+
+  useEffect(() => {
+    if (!serverId) { setLogs([]); return }
+    let active = true
+    let retry: number | undefined
+    let socket: WebSocket | undefined
+    const connect = () => {
+      if (!active) return
+      const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      socket = new WebSocket(`${scheme}//${window.location.host}/api/console/ws?serverId=${encodeURIComponent(serverId)}`)
+      socket.onmessage = event => {
+        try {
+          const item = JSON.parse(String(event.data)) as { line?: string }
+          const line = item.line
+          if (line) setLogs(lines => [...lines.slice(-1999), line])
+        } catch { setToast('Received invalid console event') }
+      }
+      socket.onclose = () => { if (active) retry = window.setTimeout(connect, 2000) }
+      socket.onerror = () => socket?.close()
+    }
+    connect()
+    return () => { active = false; if (retry) window.clearTimeout(retry); socket?.close() }
+  }, [serverId])
+
+  useEffect(() => {
+    if (!serverId) { setServer({}); return }
+    const refresh = () => Promise.all([
+      api<ServerInfo>(`/api/server?serverId=${encodeURIComponent(serverId)}`),
+      api<Record<string, number>>(`/api/metrics?serverId=${encodeURIComponent(serverId)}`),
     ]).then(([serverData, metricData]) => {
       setServer(serverData)
       setMetrics(metricData)
-    }).catch(() => undefined)
-    const refresh = window.setInterval(() => {
-      fetch('/api/metrics').then(r => r.ok ? r.json() : {}).then(setMetrics).catch(() => undefined)
-    }, 1500)
-    return () => window.clearInterval(refresh)
-  }, [])
+    }).catch(error => setToast(error.message))
+    refresh()
+    const timer = window.setInterval(refresh, 1500)
+    return () => window.clearInterval(timer)
+  }, [serverId])
 
   useEffect(() => {
     if (!toast) return
@@ -78,27 +121,33 @@ function App() {
     return () => window.clearTimeout(timer)
   }, [toast])
 
+  const refreshServers = async () => {
+    const list = await api<ServerInfo[]>('/api/servers')
+    setServers(list)
+    if (!serverId && list.length) setServerId(list[0].id)
+  }
   const action = async (name: 'start' | 'restart' | 'stop') => {
-    await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: name }) })
-    setToast(`Server ${name} requested`)
+    try {
+      await api('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: name, serverId }) })
+      setToast(`Server ${name} requested`)
+    } catch (error) { setToast(error instanceof Error ? error.message : 'Server action failed') }
   }
 
-  const serverName = String(server.name || 'Untitled Server')
-  const motd = String(server.motd || 'No server description set')
-  const address = String(server.address || '0.0.0.0:25565')
+  const serverName = server.name || 'Untitled Server'
+  const address = server.address || '0.0.0.0:25565'
 
   const renderView = () => {
     if (view === 'performance') return <Performance />
-    if (view === 'files') return <Files />
-    if (view === 'plugins') return <Plugins />
-    if (view === 'players') return <Players />
-    if (view === 'schedules') return <Schedules />
-    if (view === 'backups') return <Backups />
-    if (view === 'settings') return <Settings />
+    if (view === 'files') return <Files serverId={serverId} notify={setToast}/>
+    if (view === 'plugins') return <Plugins serverId={serverId} notify={setToast}/>
+    if (view === 'players') return <Players serverId={serverId}/>
+    if (view === 'schedules') return <Schedules serverId={serverId} notify={setToast}/>
+    if (view === 'backups') return <Backups serverId={serverId} notify={setToast}/>
+    if (view === 'settings') return <Settings serverId={serverId} onCreated={async id => {await refreshServers();setServerId(id)}} notify={setToast}/>
     return (
       <><header className="heroHeader">
-        <div className="serverIdentity"><span className={`led ${server.running ? '' : 'off'}`}/><div><div className="titleRow"><h1 className="title">{serverName}</h1><span className={`status ${server.running ? 'online' : ''}`}>{server.running ? 'Running' : 'Offline'}</span></div><p className="subtitle">{motd}</p><div className="meta"><button className="address" onClick={() => navigator.clipboard?.writeText(address)}><span>{address}</span><Icon name="copy" size={14}/></button></div></div></div>
-        <div className="power"><button className="powerStart" onClick={() => action('start')} disabled={Boolean(server.running)}><Icon name="play"/>Start</button><button className="powerRestart" onClick={() => action('restart')} disabled={!server.running}><Icon name="restart"/>Restart</button><button className="powerStop" onClick={() => action('stop')} disabled={!server.running}><Icon name="stop"/>Stop</button></div>
+        <div className="serverIdentity"><span className={`led ${server.running ? '' : 'off'}`}/><div><div className="titleRow"><h1 className="title">{serverName}</h1><span className={`status ${server.running ? 'online' : ''}`}>{server.state || 'Unconfigured'}</span></div><p className="subtitle">{serverId ? 'Managed locally' : 'Add a server in Settings to get started'}</p><div className="meta"><button className="address" onClick={() => navigator.clipboard?.writeText(address)}><span>{address}</span><Icon name="copy" size={14}/></button></div></div></div>
+        <div className="power"><button className="powerStart" onClick={() => action('start')} disabled={!serverId || Boolean(server.running)}><Icon name="play"/>Start</button><button className="powerRestart" onClick={() => action('restart')} disabled={!server.running}><Icon name="restart"/>Restart</button><button className="powerStop" onClick={() => action('stop')} disabled={!server.running}><Icon name="stop"/>Stop</button></div>
       </header>
       <section className="kpis">
         <Kpi icon="cpu" label="CPU" value={`${Number(metrics.cpu || 0).toFixed(1)}%`} accent="#e5584e" progress={Number(metrics.cpu || 0)}/>
@@ -108,13 +157,13 @@ function App() {
         <div className="kpi network"><div className="kpiLabel"><Icon name="net"/><span>Network</span></div><div className="networkValues"><span><Icon name="down" size={14}/>{Number(metrics.networkInMib || 0).toFixed(1)} MiB/s</span><span><Icon name="up" size={14}/>{Number(metrics.networkOutMib || 0).toFixed(1)} MiB/s</span></div><div className="progress"><i style={{width:'20%'}}/></div></div>
       </section>
       <section className="consoleLayout">
-        <div className="terminal"><div className="terminalHeader"><span><i className={server.running ? 'live' : ''}/> Console</span><span>container@redstone</span></div><div className="log">{logs.length ? logs.map((line, i) => <div key={i}>{line}</div>) : <div className="emptyLog">Waiting for console output…</div>}</div><form className="prompt" onSubmit={e => {e.preventDefault(); const input=e.currentTarget.elements.namedItem('command') as HTMLInputElement; if(input.value.trim()){setLogs(lines=>[...lines.slice(-1999), `$ ${input.value.trim()}`]); input.value=''}}}><span>$</span><input name="command" placeholder="Type a command…" autoComplete="off"/></form></div>
+        <div className="terminal"><div className="terminalHeader"><span><i className={server.running ? 'live' : ''}/> Console</span><span>container@redstone</span></div><div className="log">{logs.length ? logs.map((line, i) => <div key={i}>{line}</div>) : <div className="emptyLog">Waiting for console output…</div>}</div><form className="prompt" onSubmit={async e => {e.preventDefault(); const input=e.currentTarget.elements.namedItem('command') as HTMLInputElement; if(input.value.trim()){try{await api('/api/console',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverId,command:input.value.trim()})});input.value=''}catch(error){setToast(error instanceof Error?error.message:'Command failed')}}}}><span>$</span><input name="command" placeholder="Type a command…" autoComplete="off" disabled={!server.running}/></form></div>
         <aside className="sparkStack">{[['CPU load','#f5a524'],['Memory usage','#e5584e'],['Disk I/O','#a78bfa'],['Network','#38bdf8']].map(([label, color]) => <div className="sparkCard" key={label}><h4>{label}</h4><Sparkline color={color}/></div>)}</aside>
       </section></>
     )
   }
 
-  return <div className="app"><aside className="sidebar"><div className="brand"><div className="brandMark"><span>R</span></div><strong>Redstone</strong></div><div className="serverCard"><div className="serverMonogram">{serverName[0]?.toUpperCase() || 'R'}</div><div><b>{serverName}</b><small>{String(server.engine || 'Unconfigured')} {String(server.version || '')} · {String(server.node || 'local-node')}</small></div></div><span className="sectionLabel">Server</span><nav>{nav.map(item => <button key={item.id} className={view === item.id ? 'active' : ''} onClick={() => setView(item.id)}><Icon name={item.id}/><span>{item.label}</span></button>)}</nav><div className="profile"><div className="avatarFallback">A</div><div><b>Admin</b><small>Administrator</small></div><button title="Settings" onClick={() => setView('settings')}><Icon name="gear" size={16}/></button><button title="Logout"><Icon name="power" size={16}/></button></div></aside><main>{renderView()}</main>{toast && <div className="toast">{toast}</div>}</div>
+  return <div className="app"><aside className="sidebar"><div className="brand"><div className="brandMark"><span>R</span></div><strong>Redstone</strong></div><div className="serverCard"><div className="serverMonogram">{serverName[0]?.toUpperCase() || 'R'}</div><div className="serverSelect"><select aria-label="Select server" value={serverId} onChange={e=>setServerId(e.target.value)}><option value="">Select server…</option>{servers.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</select><small>{server.engine || 'Unconfigured'} {server.version || ''} · {server.node || 'local-node'}</small></div></div><span className="sectionLabel">Server</span><nav>{nav.map(item => <button key={item.id} className={view === item.id ? 'active' : ''} onClick={() => setView(item.id)}><Icon name={item.id}/><span>{item.label}</span></button>)}</nav><div className="profile"><div className="avatarFallback">A</div><div><b>Admin</b><small>Administrator</small></div><button title="Settings" onClick={() => setView('settings')}><Icon name="gear" size={16}/></button><button title="Logout"><Icon name="power" size={16}/></button></div></aside><main>{renderView()}</main>{toast && <div className="toast">{toast}</div>}</div>
 }
 
 function Kpi({ icon, label, value, accent, progress }: { icon: IconName; label: string; value: string; accent: string; progress: number }) {
@@ -126,14 +175,58 @@ function Performance() {
   return <><div className="viewHeader"><div><h1 className="title">Performance</h1><p className="subtitle">Live health and resource telemetry</p></div><button className="button">Pause telemetry</button></div><section className="healthTiles">{cards.map(([label,value,meta]) => <div className="health" key={label}><div className="healthLabel"><i/> {label}</div><b>{value}</b><small>{meta}</small></div>)}</section><section className="chartGrid"><div className="panel"><h3>Ticks per second</h3><Sparkline/></div><div className="panel"><h3>Tick time</h3><Sparkline color="#f59e0b"/></div></section><section className="resourceGrid"><div className="panel"><h3>CPU, disk and network</h3><EmptyState text="Waiting for resource telemetry"/></div><div className="panel"><h3>Memory</h3><b className="bigMetric">—</b><EmptyState text="No memory metrics yet"/></div><div className="panel"><h3>Network and disk</h3><Sparkline color="#38bdf8"/><Sparkline color="#a78bfa"/></div></section></>
 }
 
-function Files() {
-  return <><ViewHeader title="Files" action="New folder"/><div className="toolbar"><div className="crumb">container <span>/</span> <b>…</b></div><div><button className="button secondary">Upload</button><button className="button secondary">New file</button></div></div><div className="panel emptyDirectory"><Icon name="folder" size={28}/><p>No server directory configured</p><small>Select a server root in Settings</small></div></>
+function Files({ serverId, notify }: { serverId: string; notify: (message:string)=>void }) {
+  const [path,setPath]=useState('')
+  const [entries,setEntries]=useState<{name:string;isDir:boolean;size:number;modified:number|null}[]>([])
+  const [editing,setEditing]=useState('')
+  const [content,setContent]=useState('')
+  const load=()=>api<typeof entries>(`/api/files?serverId=${encodeURIComponent(serverId)}&path=${encodeURIComponent(path)}`).then(setEntries).catch(e=>notify(e.message))
+  useEffect(()=>{setEditing('');if(serverId)load();else setEntries([])},[path,serverId])
+  const full=(name:string)=>path?`${path}/${name}`:name
+  const open=async(name:string)=>{const file=full(name);try{const result=await api<{content:string}>(`/api/files/content?serverId=${encodeURIComponent(serverId)}&path=${encodeURIComponent(file)}`);setEditing(file);setContent(result.content)}catch(e){notify(e instanceof Error?e.message:'Could not open file')}}
+  const createFolder=async()=>{const name=window.prompt('Folder name');if(!name)return;try{await api('/api/files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverId,path:full(name)})});load()}catch(e){notify(e instanceof Error?e.message:'Could not create folder')}}
+  const createFile=async()=>{const name=window.prompt('File name');if(!name)return;try{await api('/api/files/content',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverId,path:full(name),content:''})});load()}catch(e){notify(e instanceof Error?e.message:'Could not create file')}}
+  const remove=async(name:string)=>{if(!window.confirm(`Delete ${name}?`))return;try{await api(`/api/files?serverId=${encodeURIComponent(serverId)}&path=${encodeURIComponent(full(name))}`,{method:'DELETE'});load()}catch(e){notify(e instanceof Error?e.message:'Could not delete file')}}
+  const save=async()=>{try{await api('/api/files/content',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverId,path:editing,content})});notify('File saved atomically');setEditing('');load()}catch(e){notify(e instanceof Error?e.message:'Could not save file')}}
+  if(editing)return <><ViewHeader title={editing} action=""/><div className="panel editorPanel"><textarea className="input editor" spellCheck={false} value={content} onChange={e=>setContent(e.target.value)}/><div className="editorActions"><button className="button secondary" onClick={()=>setEditing('')}>Cancel</button><button className="button" onClick={save}>Save changes</button></div></div></>
+  return <><div className="viewHeader"><h1 className="title">Files</h1><div><button className="button secondary" onClick={createFolder}>New folder</button> <button className="button" onClick={createFile}>New file</button></div></div><div className="toolbar"><div className="crumb">container {path.split('/').filter(Boolean).map(part=><span key={part}> / {part}</span>)}</div>{path&&<button className="button secondary" onClick={()=>setPath(path.split('/').slice(0,-1).join('/'))}>Parent folder</button>}</div>{entries.map(item=><div className="fileRow" key={item.name} onClick={()=>item.isDir?setPath(full(item.name)):open(item.name)}><Icon name={item.isDir?'folder':'file'}/><b>{item.name}</b><small>{item.isDir?'Folder':`${(item.size/1024).toFixed(1)} KB`}</small><button className="button dangerSmall" onClick={e=>{e.stopPropagation();remove(item.name)}}>Delete</button></div>)}{!entries.length&&<EmptyState text={serverId?'Directory is empty':'Add a server in Settings first'}/>}</>
 }
-function Plugins() {return <><ViewHeader title="Plugins & Mods" action=""/><div className="toolbar"><input className="input" placeholder="Search plugins, mods, datapacks…"/><select className="input"><option>Paper / Purpur</option></select></div><EmptyState text="No plugins or mods detected"/></>}
-function Players() {return <><ViewHeader title="Players" action=""/><div className="tabs"><button className="active">Online (0)</button><button>All (0)</button><button>Operators (0)</button><button>Whitelist (0)</button><button>Banned (0)</button></div><input className="input playerSearch" placeholder="Search username / UUID"/><EmptyState text="No players loaded"/></>}
-function Schedules() {return <><ViewHeader title="Schedules" action="Create schedule"/><EmptyState text="No schedules configured"/></>}
-function Backups() {return <><ViewHeader title="Backups" action="Create backup"/><div className="backupQuota">0 GiB / 0 GiB used · 0 backups</div><EmptyState text="No backups created"/></>}
-function Settings() {return <><ViewHeader title="Settings" action=""/><section className="settingsGrid"><div className="panel"><h3>SFTP details</h3><label>Host<input className="input" placeholder="sftp://host:2022"/></label><label>Username<input className="input" placeholder="username"/></label><button className="button secondary">Launch SFTP</button></div><div className="panel"><h3>Server details</h3><label>Server name<input className="input" placeholder="Enter server name"/></label><label>Description<textarea className="input" placeholder="Enter server description"/></label><label>Start command<textarea className="input" placeholder="java -Xms4G -Xmx4G -jar server.jar --nogui"/></label><label>Server JAR<input className="input" placeholder="paper.jar"/></label><button className="button">Save changes</button></div></section></>}
+function Plugins({ notify }: { serverId:string; notify:(message:string)=>void }) {
+  const [query,setQuery]=useState('')
+  const [hits,setHits]=useState<{project_id:string;title:string;description:string;downloads:number;icon_url?:string}[]>([])
+  useEffect(()=>{if(!query.trim()){setHits([]);return}const timer=window.setTimeout(()=>api<{hits:typeof hits}>(`/api/plugins/search?query=${encodeURIComponent(query)}`).then(r=>setHits(r.hits||[])).catch(e=>notify(e.message)),350);return()=>window.clearTimeout(timer)},[query])
+  return <><ViewHeader title="Plugins & Mods" action=""/><div className="toolbar"><input className="input" placeholder="Search plugins, mods, datapacks…" value={query} onChange={e=>setQuery(e.target.value)}/><select className="input" aria-label="Platform"><option>Paper / Purpur</option><option>Fabric</option><option>Forge</option></select></div>{hits.map(hit=><div className="fileRow pluginRow" key={hit.project_id}><div className="pluginIcon">{hit.icon_url?<img src={hit.icon_url} alt=""/>:hit.title[0]}</div><div><b>{hit.title}</b><small>{hit.description}</small></div><span>{hit.downloads.toLocaleString()} downloads</span></div>)}{!hits.length&&<EmptyState text={query?'No matching plugins':'Search Modrinth for server plugins'}/>}</>
+}
+function Players({ serverId }: {serverId:string}) {
+  const [players,setPlayers]=useState<{name:string;uuid:string|null}[]>([])
+  useEffect(()=>{if(serverId)api<typeof players>(`/api/players?serverId=${encodeURIComponent(serverId)}`).then(setPlayers).catch(()=>setPlayers([]))},[serverId])
+  return <><ViewHeader title="Players" action=""/><div className="tabs"><button className="active">Online ({players.length})</button><button>All</button><button>Operators</button><button>Whitelist</button><button>Banned</button></div><input className="input playerSearch" placeholder="Search username / UUID"/>{players.map(player=><div className="fileRow" key={player.name}><div className="avatarFallback">{player.name[0]}</div><b>{player.name}</b><small>{player.uuid||'UUID unavailable'}</small><span className="status online">Online</span></div>)}{!players.length&&<EmptyState text="No players are currently connected"/>}</>
+}
+function Schedules({ serverId, notify }: {serverId:string;notify:(message:string)=>void}) {
+  const [enabled,setEnabled]=useState(false)
+  const [hours,setHours]=useState(24)
+  useEffect(()=>{if(serverId)api<{server:{scheduledRestart?:{enabled:boolean;intervalHours:number}}}>(`/api/settings?serverId=${encodeURIComponent(serverId)}`).then(r=>{setEnabled(Boolean(r.server.scheduledRestart?.enabled));setHours(r.server.scheduledRestart?.intervalHours||24)}).catch(e=>notify(e.message))},[serverId])
+  const save=async()=>{try{const {server}=await api<{server:Record<string,unknown>}>(`/api/settings?serverId=${encodeURIComponent(serverId)}`);server.scheduledRestart={enabled,intervalHours:hours};await api(`/api/server?serverId=${encodeURIComponent(serverId)}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(server)});notify('Scheduled restart saved')}catch(e){notify(e instanceof Error?e.message:'Could not save schedule')}}
+  return <><ViewHeader title="Schedules" action=""/><div className="panel schedulePanel"><h3>Scheduled server restart</h3><p className="subtitle">Warn players 60 seconds before the restart.</p><label className="checkLabel"><input type="checkbox" checked={enabled} onChange={e=>setEnabled(e.target.checked)}/> Enable scheduled restart</label><label>Interval in hours<input className="input" type="number" min="1" value={hours} onChange={e=>setHours(Number(e.target.value))}/></label><button className="button" onClick={save} disabled={!serverId}>Save schedule</button></div></>
+}
+function Backups({ serverId, notify }: {serverId:string;notify:(message:string)=>void}) {
+  const [items,setItems]=useState<{name:string;sizeBytes:number;sha256:string}[]>([])
+  const load=()=>{if(serverId)api<typeof items>(`/api/backups?serverId=${encodeURIComponent(serverId)}`).then(setItems).catch(e=>notify(e.message))}
+  useEffect(()=>{load()},[serverId])
+  const create=async()=>{try{await api('/api/backups/create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverId})});notify('Backup created');load()}catch(e){notify(e instanceof Error?e.message:'Backup failed')}}
+  const restore=async(name:string)=>{if(!window.confirm(`Restore ${name}? The current world will be moved aside first.`))return;try{await api('/api/backups/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverId,name})});notify('Backup restored')}catch(e){notify(e instanceof Error?e.message:'Restore failed')}}
+  const remove=async(name:string)=>{if(!window.confirm(`Delete ${name}?`))return;try{await api(`/api/backups/${encodeURIComponent(name)}?serverId=${encodeURIComponent(serverId)}`,{method:'DELETE'});load()}catch(e){notify(e instanceof Error?e.message:'Delete failed')}}
+  return <><div className="viewHeader"><h1 className="title">Backups</h1><button className="button" disabled={!serverId} onClick={create}>Create backup</button></div><div className="backupQuota">{items.length} backup{items.length===1?'':'s'} · includes world data and server.properties</div>{items.map(item=><div className="fileRow" key={item.name}><Icon name="check"/><div><b>{item.name}</b><small>{item.sha256.slice(0,20)}…</small></div><span>{(item.sizeBytes/1024/1024).toFixed(1)} MiB</span><button className="button secondary" onClick={()=>restore(item.name)}>Restore</button><button className="button dangerSmall" onClick={()=>remove(item.name)}>Delete</button></div>)}{!items.length&&<EmptyState text={serverId?'No backups created yet':'Add a server in Settings first'}/>}</>
+}
+function Settings({ serverId, onCreated, notify }: {serverId:string;onCreated:(id:string)=>void;notify:(message:string)=>void}) {
+  const empty={name:'',directory:'',serverJar:'',javaExecutable:'java',serverType:'Vanilla',minecraftVersion:'',minMemoryMb:1024,maxMemoryMb:2048,port:25565,autoRestart:false,autoBackup:false,autoStartOnAppLaunch:false,extraJvmArgs:'',extraServerArgs:'',autoBackupIntervalMinutes:60,backupRetention:10,stopTimeoutSeconds:30}
+  const [form,setForm]=useState<Record<string,unknown>>(empty)
+  const [busy,setBusy]=useState(false)
+  useEffect(()=>{if(!serverId){setForm(empty);return}api<{server:Record<string,unknown>}>(`/api/settings?serverId=${encodeURIComponent(serverId)}`).then(r=>setForm(r.server)).catch(e=>notify(e.message))},[serverId])
+  const change=(key:string,value:unknown)=>setForm(current=>({...current,[key]:value}))
+  const save=async()=>{setBusy(true);try{if(serverId){await api(`/api/server?serverId=${encodeURIComponent(serverId)}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(form)});notify('Server settings saved')}else{const created=await api<ServerInfo>('/api/servers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(form)});notify('Server added');onCreated(created.id)}}catch(e){notify(e instanceof Error?e.message:'Could not save server settings')}finally{setBusy(false)}}
+  return <><ViewHeader title="Settings" action=""/><section className="settingsGrid"><div className="panel"><h3>Server details</h3><label>Server name<input className="input" placeholder="Enter server name" value={String(form.name||'')} onChange={e=>change('name',e.target.value)}/></label><label>Server directory<input className="input" placeholder="Absolute server folder path" value={String(form.directory||'')} onChange={e=>change('directory',e.target.value)}/></label><label>Server JAR<input className="input" placeholder="paper.jar or absolute path" value={String(form.serverJar||'')} onChange={e=>change('serverJar',e.target.value)}/></label><label>Java executable<input className="input" placeholder="java" value={String(form.javaExecutable||'')} onChange={e=>change('javaExecutable',e.target.value)}/></label><label>Server type<input className="input" placeholder="Vanilla, Paper, Fabric…" value={String(form.serverType||'')} onChange={e=>change('serverType',e.target.value)}/></label><label>Minecraft version<input className="input" placeholder="e.g. 1.21.4" value={String(form.minecraftVersion||'')} onChange={e=>change('minecraftVersion',e.target.value)}/></label></div><div className="panel"><h3>Startup and automation</h3><label>Minimum memory (MB)<input className="input" type="number" min="1" value={Number(form.minMemoryMb||1024)} onChange={e=>change('minMemoryMb',Number(e.target.value))}/></label><label>Maximum memory (MB)<input className="input" type="number" min="1" value={Number(form.maxMemoryMb||2048)} onChange={e=>change('maxMemoryMb',Number(e.target.value))}/></label><label>Port<input className="input" type="number" min="1" max="65535" value={Number(form.port||25565)} onChange={e=>change('port',Number(e.target.value))}/></label><label>Extra JVM arguments<input className="input" placeholder="-XX:+UseG1GC" value={String(form.extraJvmArgs||'')} onChange={e=>change('extraJvmArgs',e.target.value)}/></label><label>Extra server arguments<input className="input" placeholder="Server arguments" value={String(form.extraServerArgs||'')} onChange={e=>change('extraServerArgs',e.target.value)}/></label><label className="checkLabel"><input type="checkbox" checked={Boolean(form.autoRestart)} onChange={e=>change('autoRestart',e.target.checked)}/> Restart after unexpected exit</label><label className="checkLabel"><input type="checkbox" checked={Boolean(form.autoBackup)} onChange={e=>change('autoBackup',e.target.checked)}/> Automatic world backups</label><button className="button" disabled={busy} onClick={save}>{serverId?'Save changes':'Add server'}</button></div></section></>
+}
 
 function ViewHeader({ title, action }: { title:string; action:string }) {return <div className="viewHeader"><h1 className="title">{title}</h1>{action && <button className="button">{action}</button>}</div>}
 function EmptyState({ text }: { text:string }) {return <div className="emptyState"><Icon name="folder" size={24}/><span>{text}</span></div>}

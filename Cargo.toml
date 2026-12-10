@@ -1,0 +1,16 @@
+[package]
+name = "redstone"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "compression-br", "trace"] }
+sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio", "migrate"] }
+rust-embed = "8"
+mime_guess = "2"
+sysinfo = "0.33"
+chrono = { version = "0.4", features = ["serde"] }

@@ -1,0 +1,6 @@
+:root{font-family:Geist,'Segoe UI',system-ui,sans-serif;color:#eef0f3;background:#08090b;font-synthesis:none;text-rendering:optimizeLegibility;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;min-width:320px;min-height:100vh}
+button,input,select,textarea{font:inherit}
+button{cursor:pointer}
+#root{min-height:100vh}
